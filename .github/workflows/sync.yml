@@ -1,0 +1,63 @@
+name: sync index
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-index
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch upstream index
+        run: |
+          set -euo pipefail
+          URL="https://api.dshfind.com/market/dsh-index.json"
+          OUT="$RUNNER_TEMP/dsh-index.json"
+          for i in 1 2 3 4 5; do
+            if curl -fsS --max-time 180 --retry 2 --retry-delay 5 -o "$OUT" "$URL"; then
+              echo "fetched on attempt $i"
+              break
+            fi
+            echo "attempt $i failed, sleeping 10s"
+            sleep 10
+          done
+          test -s "$OUT"
+          wc -c "$OUT"
+          node -e 'const fs=require("fs");const b=fs.readFileSync(process.argv[1]);const j=JSON.parse(b.toString("utf8"));if(j.format!==1)throw new Error("format must be 1");if(!Array.isArray(j.plugins)||j.plugins.length===0)throw new Error("plugins must be a non-empty array");console.log("valid format="+j.format+" plugins="+j.plugins.length+" bytes="+b.length);' "$OUT"
+
+      - name: Publish when changed
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          SRC="$RUNNER_TEMP/dsh-index.json"
+          NEW_SHA=$(sha256sum "$SRC" | cut -d' ' -f1)
+          SITE="https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}"
+          OLD_SHA=$(curl -fsS --max-time 30 "$SITE/index.sha256?t=$(date +%s)" || true)
+          OLD_SHA=$(printf '%s' "$OLD_SHA" | tr -d '[:space:]')
+          echo "new=$NEW_SHA"
+          echo "old=${OLD_SHA:-none}"
+          if [ "$NEW_SHA" = "$OLD_SHA" ]; then
+            echo "unchanged, nothing to publish"
+            exit 0
+          fi
+          PUB="$RUNNER_TEMP/pub"
+          mkdir -p "$PUB"
+          cp "$SRC" "$PUB/dsh-index.json"
+          printf '%s\n' "$NEW_SHA" > "$PUB/index.sha256"
+          cd "$PUB"
+          git init -q -b gh-pages
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -q -m "sync $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          git push -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" gh-pages
+          echo published
